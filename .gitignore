@@ -1,0 +1,30 @@
+# R / RStudio
+.Rhistory
+.RData
+.Ruserdata
+.Rproj.user/
+*.Rproj
+
+# Saved MCMC fits and large R objects (exceed GitHub 100 MB limit)
+fits/
+*.rds
+*.RData
+
+# Local archive (personal study notes, course materials, drafts)
+_local_archive/
+
+# Quarto / LaTeX build artifacts
+.quarto/
+*_cache/
+*_files/
+*.aux
+*.log
+*.out
+*.toc
+*.fls
+*.fdb_latexmk
+*.synctex.gz
+
+# OS files
+.DS_Store
+Thumbs.db

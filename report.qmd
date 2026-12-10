@@ -1,0 +1,1835 @@
+---
+title: "Bayesian Multilevel and Distributional Modeling of Short-Term Rental Pricing Dynamics in Milan"
+bibliography: references.bib
+format:
+  pdf:
+    documentclass: article
+    papersize: a4
+    fontsize: 10pt
+    geometry:
+      - top=20mm
+      - bottom=20mm
+      - left=20mm
+      - right=20mm
+    toc: true
+    toc-depth: 2
+    number-sections: true
+    colorlinks: true
+    linkcolor: "NavyBlue"
+    citecolor: "NavyBlue"
+    urlcolor: "NavyBlue"
+    fig-pos: "htbp"
+    tbl-pos: "H"
+    keep-tex: false
+    include-in-header:
+      text: |
+        \usepackage{booktabs}
+        \usepackage{float}
+        \floatplacement{table}{H}
+        \usepackage{placeins}
+        \usepackage{amsmath,amssymb}
+        \usepackage{caption}
+        \captionsetup[table]{font=small,labelfont=bf,skip=5pt}
+        \renewcommand{\arraystretch}{1.15}
+        \setlength{\tabcolsep}{6pt}
+        \setlength{\heavyrulewidth}{0.08em}
+        \setlength{\lightrulewidth}{0.05em}
+        \setlength{\cmidrulewidth}{0.03em}
+        \let\Oldsection\section
+        \renewcommand{\section}{\FloatBarrier\Oldsection}
+        \let\Oldsubsection\subsection
+        \renewcommand{\subsection}{\FloatBarrier\Oldsubsection}
+  html:
+    toc: true
+    toc-depth: 3
+    number-sections: true
+    theme: cosmo
+    embed-resources: true
+    code-tools: true
+    include-in-header:
+      text: |
+        <style>
+          /* Authentic LaTeX Booktabs Styling for Quarto HTML */
+          table, .table {
+            border-top: 2px solid #1a1a1a !important;
+            border-bottom: 2px solid #1a1a1a !important;
+            border-left: none !important;
+            border-right: none !important;
+            margin-top: 1.25rem !important;
+            margin-bottom: 1.75rem !important;
+            border-collapse: collapse !important;
+            font-variant-numeric: tabular-nums;
+          }
+          table th, .table th {
+            border-top: none !important;
+            border-bottom: 1.2px solid #1a1a1a !important;
+            border-left: none !important;
+            border-right: none !important;
+            font-weight: 700 !important;
+            color: #1a1a1a !important;
+            padding: 8px 12px !important;
+            background-color: transparent !important;
+          }
+          table td, .table td {
+            border: none !important;
+            padding: 6px 12px !important;
+            color: #222222 !important;
+            background-color: transparent !important;
+          }
+          table tbody tr:hover td, .table tbody tr:hover td {
+            background-color: rgba(0, 0, 0, 0.025) !important;
+          }
+          caption, .table caption {
+            caption-side: top !important;
+            text-align: left !important;
+            font-weight: 600 !important;
+            color: #1a1a1a !important;
+            margin-bottom: 0.4rem !important;
+            font-size: 0.95rem !important;
+          }
+        </style>
+execute:
+  echo: false
+  warning: false
+  message: false
+editor: 
+  markdown: 
+    wrap: 72
+---
+
+```{r}
+#| label: setup
+.libPaths(c(Sys.getenv("R_LIBS_USER"), .libPaths()))
+suppressPackageStartupMessages({
+  library(dplyr)
+  library(tidyr)
+  library(knitr)
+  library(kableExtra)
+  library(brms)
+  library(loo)
+  library(posterior)
+  library(priorsense)
+})
+
+prep <- readRDS("fits/prepared_data.rds")
+res  <- readRDS("fits/workflow_results.rds")
+m1   <- readRDS("fits/m1_fit.rds")
+m2   <- readRDS("fits/m2_fit.rds")
+m3   <- readRDS("fits/m3_fit.rds")
+
+fig_path <- function(stem) {
+  if (knitr::is_latex_output()) {
+    paste0("figures/", stem, ".pdf")
+  } else {
+    paste0("figures/", stem, ".png")
+  }
+}
+
+bda_kable <- function(df, col.names, align = NULL, font_size = 9, scale = FALSE, col_widths = NULL) {
+  fmt <- ifelse(knitr::is_latex_output(), "latex", "html")
+  opts <- if (scale) c("scale_down") else NULL
+  k <- kable(df, format = fmt, col.names = col.names, align = align, booktabs = TRUE, linesep = "")
+  if (knitr::is_latex_output()) {
+    k <- kable_styling(k, latex_options = opts, font_size = font_size, position = "center") |>
+      row_spec(0, bold = TRUE)
+    if (!is.null(col_widths)) {
+      for (idx in seq_along(col_widths)) {
+        if (!is.na(col_widths[idx])) {
+          k <- column_spec(k, idx, width = col_widths[idx])
+        }
+      }
+    }
+  } else {
+    k <- kable_styling(k, bootstrap_options = c("hover"), full_width = FALSE, position = "center") |>
+      row_spec(0, bold = TRUE)
+  }
+  return(k)
+}
+
+# Helper: decimal places for 2 significant digits of posterior SD
+sig2_dec <- function(sd_val) {
+  pmax(0L, 1L - floor(log10(abs(sd_val))))
+}
+
+fmt_mean_sd <- function(est, sd_val) {
+  d <- sig2_dec(sd_val)
+  mapply(function(e, s, dec) sprintf(paste0("%.", dec, "f (%.", dec, "f)"), e, s), est, sd_val, d)
+}
+
+fmt_ci <- function(lo, hi, sd_val) {
+  d <- sig2_dec(sd_val)
+  mapply(function(l, h, dec) sprintf(paste0("[%.", dec, "f, %.", dec, "f]"), l, h), lo, hi, d)
+}
+
+# Precomputed live summaries so prose and tables stay 100% synced with saved fits
+nil_counts_train <- prep$d_train |> count(nil, sort = TRUE)
+max_nil_n <- nil_counts_train$n[1]
+min_log_y <- min(prep$d_train$log_price)
+max_log_y <- max(prep$d_train$log_price)
+
+dr2 <- as_draws_df(m2)
+dr3 <- as_draws_df(m3)
+m3_ndraws <- ndraws(m3)
+
+m2_tau1_mean <- mean(dr2$sd_nil__log2_acc_c)
+m2_tau1_q05  <- quantile(dr2$sd_nil__log2_acc_c, 0.05, names = FALSE)
+m2_tau1_q95  <- quantile(dr2$sd_nil__log2_acc_c, 0.95, names = FALSE)
+
+# M3 parameter summary (posterior means, medians, SDs, 90% CIs, and multiplicative medians)
+m3_vars <- c(
+  "b_Intercept", "b_log2_acc_c", "b_bedrooms_c", "b_bathrooms_c",
+  "b_is_private_room", "b_dist_duomo_c", "b_has_elevator",
+  "b_is_superhost", "b_is_multi_host", "b_log_reviews_c",
+  "b_sigma_Intercept", "b_sigma_is_private_room", "b_sigma_dist_duomo_c",
+  "b_sigma_log2_acc_c", "sd_nil__Intercept", "sd_nil__log2_acc_c",
+  "cor_nil__Intercept__log2_acc_c", "nu"
+)
+m3_sum <- summarise_draws(
+  subset_draws(dr3, variable = m3_vars),
+  mean = mean, median = median, sd = sd,
+  q05 = ~quantile(.x, 0.05, names = FALSE),
+  q95 = ~quantile(.x, 0.95, names = FALSE)
+) |>
+  mutate(
+    pct_med = 100 * (exp(median) - 1),
+    pct_q05 = 100 * (exp(q05) - 1),
+    pct_q95 = 100 * (exp(q95) - 1)
+  )
+m3_get <- function(v) m3_sum[m3_sum$variable == v, ]
+
+p_super_pos <- mean(dr3$b_is_superhost > 0)
+p_nu_le4    <- mean(dr3$nu <= 4)
+
+# Figino live summary for Section 8.2 prose (matches Table 10)
+re3_live <- ranef(m3, probs = c(0.05, 0.95))$nil
+figino_u0  <- re3_live["FIGINO", "Estimate", "Intercept"]
+figino_q05 <- re3_live["FIGINO", "Q5", "Intercept"]
+figino_q95 <- re3_live["FIGINO", "Q95", "Intercept"]
+
+# Diagnostics live summaries (robust to 4-row or 5-row diag_table)
+diag_m1  <- res$diag_table[1, ]
+diag_m2i <- res$diag_table[2, ]
+diag_m2  <- res$diag_table[3, ]
+diag_m3  <- res$diag_table[nrow(res$diag_table), ]
+
+# LOO & holdout live summaries
+loo_m2_vs_m1 <- loo_compare(res$loo1, res$loo2)
+elpd_diff_m2_m1 <- -loo_m2_vs_m1["m1", "elpd_diff"]
+se_diff_m2_m1   <-  loo_m2_vs_m1["m1", "se_diff"]
+elpd_diff_m3_m2 <- -res$loo_comp["m2", "elpd_diff"]
+se_diff_m3_m2   <-  res$loo_comp["m2", "se_diff"]
+elpd_diff_m3_m1 <- -res$loo_comp["m1", "elpd_diff"]
+se_diff_m3_m1   <-  res$loo_comp["m1", "se_diff"]
+
+ho_m1 <- res$holdout_metrics[1, ]
+ho_m2 <- res$holdout_metrics[2, ]
+ho_m3 <- res$holdout_metrics[3, ]
+
+# Power-scaling live summaries
+ps_all_df <- bind_rows(
+  as_tibble(res$ps1) |> mutate(Model = "M1"),
+  as_tibble(res$ps2) |> mutate(Model = "M2"),
+  as_tibble(res$ps3) |> mutate(Model = "M3")
+)
+ps_max_prior <- max(ps_all_df$prior, na.rm = TRUE)
+ps_max_var   <- ps_all_df$variable[which.max(ps_all_df$prior)]
+ps_min_lik   <- min(ps_all_df$likelihood, na.rm = TRUE)
+ps_max_lik   <- max(ps_all_df$likelihood, na.rm = TRUE)
+```
+
+\newpage
+# Introduction
+
+Short-term accommodation platforms play a substantial role in urban
+hospitality markets across major European cities. Milan provides a rich
+setting for studying short-term rental pricing: as a major Italian
+financial, university, fashion, and design center, it combines
+concentrated tourism and business demand in its historic core with
+diverse residential and university districts extending toward the outer
+municipal boundary.
+
+Administratively, Milan is partitioned into 88 official *Nuclei di
+Identità Locale* (NILs), neighborhoods reflecting local urban structure
+and services. Advertised nightly prices vary substantially across the
+city, from central districts (*Duomo*, *Brera*, *Magenta–S. Vittore*)
+and business or nightlife areas (*Garibaldi Repubblica*, *Navigli*) to
+university quarters (*Città Studi*, *Bovisa*) and outer residential
+areas (*Lodi–Corvetto*, *Quarto Oggiaro*, *Figino*). Modeling
+neighborhood-level pricing in this setting involves three statistical
+challenges that motivate an iterative Bayesian workflow
+[@gelman2020workflow]. The first is illustrated in @fig-intro for the 76
+NILs represented in our $N = 3{,}000$ estimation sample
+(@sec-filtering); the second and third are examined in the exploratory
+distributions of @sec-exppt (@fig-eda B):
+
+1.  **Sample-size imbalance across neighborhoods:** Some central NILs
+    contain hundreds of active listings in our estimation sample
+    (whereas 11 very small NILs are absent from the random training
+    subsample and 1 has no listings), while 15 represented neighborhoods
+    have at most five listings. Unpooled neighborhood estimates risk
+    severe overfitting in sparse districts, whereas complete pooling
+    ignores neighborhood-level differences beyond radial distance from
+    the city center.
+2.  **Heavy tails and extreme observations:** Even after logarithmic
+    transformation, advertised nightly prices exhibit heavy upper tails.
+    A standard Gaussian observation model must accommodate extreme
+    observations through a single global residual variance, which can
+    distort central predictive density and interval calibration.
+3.  **Non-constant price dispersion:** Variability in log-prices is not
+    uniform across listing segments; in particular, private rooms and
+    more central listings show wider dispersion than comparable
+    peripheral entire apartments.
+
+```{r}
+#| label: fig-intro
+#| fig-cap: "Severe sample-size imbalance across the 76 Milan NILs represented in the N = 3,000 training sample"
+#| out-width: "100%"
+knitr::include_graphics(fig_path("fig0_intro_challenges"))
+```
+
+Guided by these features, this study addresses three research questions:
+
+- **RQ1 (Listing and Host Associations):** Conditional on location, how
+  strongly are structural capacity (guests, bedrooms, bathrooms), room
+  type, listed elevator access, and host attributes associated with
+  advertised nightly short-term rental prices in Milan?
+- **RQ2 (Spatial Hierarchy and Partial Pooling):** How much
+  neighborhood-level price variation across Milan's NILs persists beyond
+  radial distance from Piazza del Duomo, does the association with guest
+  capacity vary across neighborhoods, and how does hierarchical partial
+  pooling regularize estimates in neighborhoods with few listings?
+- **RQ3 (Distributional Adequacy and Calibration):** Does expanding a
+  hierarchical Gaussian regression to a heavy-tailed Student-$t$ model
+  with covariate-dependent residual scale improve out-of-sample
+  predictive density and predictive interval calibration?
+
+To address these questions, we implement an iterative three-model
+Bayesian workflow: starting from a pooled Gaussian baseline (**M1**),
+expanding to a hierarchical varying-intercept, varying-slope Gaussian
+model across NILs (**M2**), and concluding with a hierarchical
+distributional Student-$t$ model with covariate-dependent scale
+(**M3**).
+
+# Data Description and Preprocessing
+
+## Data Provenance and Relation to Existing Studies
+
+Our data were obtained from Inside Airbnb [@insideairbnb], an
+independent project that collects publicly available information on
+Airbnb listings. We use the detailed Milan dataset (`listings.csv.gz`)
+from the September 2026 snapshot, containing 25,338 listings and 90
+variables. Each observation represents a listing and includes its
+advertised nightly price, geographic coordinates, NIL neighborhood,
+accommodation characteristics, amenities, and host information.
+
+Previous studies have analyzed Airbnb pricing using other datasets and
+methods. @gyódi2021 examine log-transformed accommodation prices in ten
+European cities using frequentist spatial regression models. We instead
+focus on Milan and use Bayesian hierarchical models with partial pooling
+across NIL neighborhoods, along with a heavy-tailed, varying-scale
+observation model. @yao2022 use machine-learning classification
+(AutoGluon) to group Beijing listings into four discrete price
+categories, whereas we model log-price as a continuous outcome and
+quantify full posterior and predictive uncertainty. Our analysis was
+developed independently rather than reproducing an existing case study
+of this Milan snapshot.
+
+## Regulatory Filtering and Sampling Strategy {#sec-filtering}
+
+We first exclude 3,684 listings for which the dataset contains no
+nightly price. These listings have information on the accommodation, but
+no recorded amount charged per night, so they cannot be used to model
+price. This leaves 21,654 listings across 87 NIL neighborhoods (one of
+Milan's 88 official NILs has no listings in this snapshot).
+
+We then retain listings with a minimum stay requirement of no more than
+30 nights (`minimum_nights <= 30`), meaning that they allow bookings of
+30 nights or fewer. This threshold is motivated by the 30-day definition
+of short-term rental contracts (*locazioni brevi*) in Italian tax law
+(*Decreto-Legge 50/2017*). Our aim is to study accommodation available
+for short visits, including listings that also accept longer stays. This
+step removes 2,532 listings that require a minimum stay exceeding 30
+nights.
+
+We focus on residential accommodations (`Entire home/apt` and
+`Private room`), excluding the remaining room types (shared rooms and
+commercial hotel rooms), which account for 58 listings. We restrict
+advertised nightly prices to €20–€2,000, excluding 62 listings outside
+this range, require valid bathroom counts in $[0.5, 8]$ (removing 49
+records), and drop 4 records with missing values for the selected
+predictors. The resulting filtered dataset contains 18,949 listings
+across 87 neighborhoods (@tbl-funnel).
+
+```{r}
+#| label: tbl-funnel
+#| tbl-cap: "Funnel from raw Inside Airbnb Milan scrape to estimation and held-out test sets."
+prep$funnel |>
+  mutate(
+    Step = c(
+      "Raw Inside Airbnb Milan snapshot (Sept 2026)",
+      "Listings with non-missing nightly price",
+      "Listings with minimum stay of at most 30 nights",
+      "Residential Entire apt / Private room, €20–€2,000, complete predictors",
+      "Random Bayesian estimation sample",
+      "Held-out test set"
+    ),
+    Listings = format(Listings, big.mark = ",")
+  ) |>
+  bda_kable(
+    col.names = c("Preprocessing Stage", "Listings", "Milan NILs"),
+    align = c("l", "r", "r"),
+    font_size = 9,
+    scale = FALSE
+  )
+```
+
+To keep computation time manageable during repeated model fitting and
+sensitivity checks, we randomly select $N = 3,000$ listings for model
+estimation using a fixed random seed (`seed = 2026`) for
+reproducibility. The remaining $N_{\text{test}} = 15,949$ listings form
+a held-out test set, whose prices are held out during estimation. The
+training sample covers 76 of the 87 neighborhoods, with neighborhood
+sample sizes ranging from 1 listing (e.g., *Figino*, *Trenno*) to
+`r max_nil_n` listings (*Duomo*). For test listings in the 11
+neighborhoods not represented in the training sample, hierarchical
+predictions draw from the estimated population distribution of
+neighborhood effects, naturally accounting for uncertainty about unseen
+neighborhoods.
+
+## Outcome Transformation, Covariates, and Exploratory Patterns {#sec-exppt}
+
+Nightly prices (`price_eur`) are strictly positive and strongly
+right-skewed: most listings have moderate prices, while a smaller number
+have much higher prices. In the training sample, the median is €169, the
+25th and 75th percentiles are €129 and €235, and the 99th percentile is
+€953 (€965 across all 18,949 filtered listings). We model the natural
+logarithm of price, $y_i = \log(\text{price}_i)$, to reduce this
+skewness and express predictor associations as relative (multiplicative)
+price changes rather than fixed euro amounts.
+
+Predictors were selected based on domain relevance to accommodation
+pricing (@tbl-vars). Most are directly available in the dataset, while
+distance from Piazza del Duomo is calculated from geographic coordinates
+and elevator availability is extracted from the amenities text. Text
+identifiers such as listing URLs and titles are excluded. We include a
+focused set of structural, location, and host predictors to keep the
+models interpretable.
+
+Continuous and count predictors are centered at concrete reference
+values so that the model intercept is easy to interpret. Guest capacity
+is transformed using $\log_2(\text{accommodates}) - 1$: an increase of
+one unit corresponds to doubling guest capacity, and subtracting one
+sets a 2-guest listing as the reference value ($\log_2(2) = 1$). We
+subtract 1 from bedroom and bathroom counts so zero corresponds to a
+1-bedroom, 1-bathroom listing. Distance is centered at 2.5 km from
+Piazza del Duomo, roughly corresponding to Milan's inner ring road and
+Central Station area. For review counts, we use
+$\log(1 + \text{reviews})$ to handle listings with zero reviews while
+compressing very large review counts, and subtract the training-sample
+mean ($2.85$) so zero represents average review activity. The exact same
+centering constants are applied to the test set.
+
+```{r}
+#| label: tbl-vars
+#| tbl-cap: "Outcome and predictor definitions, with summaries in the estimation sample (N = 3,000): median [interquartile range] on the original scale for continuous and count variables, and share of ones for binary indicators."
+d_tr <- prep$d_train
+r_half <- function(x, d = 0) sprintf(paste0("%.", d, "f"), floor(x * 10^d + 0.5) / 10^d)
+med_iqr <- function(x, d = 0, pre = "") {
+  q <- quantile(x, c(0.5, 0.25, 0.75), names = FALSE)
+  paste0(pre, r_half(q[1], d), " [", pre, r_half(q[2], d), ", ", pre, r_half(q[3], d), "]")
+}
+share <- function(x) paste0(r_half(100 * mean(x)), "%")
+tibble(
+  Variable = c(
+    "log_price",
+    "log2_acc_c",
+    "bedrooms_c",
+    "bathrooms_c",
+    "is_private_room",
+    "dist_duomo_c",
+    "has_elevator",
+    "is_superhost",
+    "is_multi_host",
+    "log_reviews_c"
+  ),
+  Definition = c(
+    "log(price_eur): natural logarithm of the advertised nightly price in euros.",
+    "log2(accommodates) - 1, where accommodates is maximum guest capacity.",
+    "bedrooms - 1: centered number of bedrooms.",
+    "bathrooms - 1: centered number of bathrooms.",
+    "One for a private room; zero for an entire home or apartment.",
+    "dist_duomo_km - 2.5: distance from Piazza del Duomo via a local equirectangular approximation.",
+    "One if an elevator appears in the listed amenities; zero otherwise.",
+    "One if the host has Superhost status; zero otherwise.",
+    "One if calculated_host_listings_count > 1 (active Milan listings); zero otherwise.",
+    "log(1 + reviews) - 2.85, using the total number of reviews."
+  ),
+  Role = c(
+    "Outcome to be explained and predicted.",
+    "Accounts for how many guests the accommodation can host.",
+    "Captures sleeping-space arrangements beyond maximum guest capacity.",
+    "Accounts for differences in bathroom provision.",
+    "Captures differences in privacy and exclusive use of the accommodation.",
+    "Measures proximity to the city center.",
+    "Represents a building amenity potentially associated with accessibility and price.",
+    "Accounts for a host distinction potentially associated with reputation and pricing.",
+    "Distinguishes hosts with multiple active Milan listings from single-listing hosts.",
+    "Accounts for accumulated review activity."
+  ),
+  Summary = c(
+    med_iqr(d_tr$price_eur, pre = "€"),
+    paste(med_iqr(d_tr$accommodates), "guests"),
+    paste(med_iqr(d_tr$bedrooms), "bedrooms"),
+    paste(med_iqr(d_tr$bathrooms_num), "bathrooms"),
+    paste(share(d_tr$is_private_room), "private rooms"),
+    paste(med_iqr(d_tr$dist_duomo_km, d = 1), "km"),
+    paste(share(d_tr$has_elevator), "with elevator"),
+    paste(share(d_tr$is_superhost), "Superhosts"),
+    paste(share(d_tr$is_multi_host), "multi-listing hosts"),
+    paste(med_iqr(d_tr$number_of_reviews), "reviews")
+  )
+) |>
+  bda_kable(
+    col.names = c("Variable", "Definition and coding", "Role in the analysis", "Training sample"),
+    align = c("l", "l", "l", "l"),
+    font_size = 8.5,
+    scale = FALSE,
+    col_widths = c("2.5cm", "5.7cm", "4.3cm", "2.8cm")
+  )
+```
+
+```{r}
+#| label: fig-eda
+#| fig-cap: "Exploratory overview of Milan Airbnb pricing: (A) spatial median prices with dashed 2.5 km and 5 km rings around Piazza del Duomo; (B) training log-price densities by room type with dotted vertical line at the overall training median (€169)."
+#| out-width: "100%"
+knitr::include_graphics(fig_path("fig1_milan_eda"))
+```
+
+@fig-eda provides geographic context and an exploratory check of the
+outcome. @fig-eda A, intended only as background, shows the geographic
+distribution of median nightly prices across all 18,949 filtered
+listings: prices are highest near Piazza del Duomo and decrease toward
+the periphery, but neighborhoods at similar distances from the center
+still show noticeable price differences. Because the test set is
+strictly held out during modeling, this visual overview serves purely to
+describe the urban geography of the market, whereas all exploratory
+feature checks and subsequent model choices are based on the training
+sample. @fig-eda B compares log-price distributions by room type in the
+training sample: private rooms have a lower median price than entire
+apartments (€116 vs. €174) and a wider spread on the log scale,
+alongside heavy tails in both groups. These empirical features suggest
+that a statistical model will need to account not only for average price
+trends across space, but also for differences in price variability
+across accommodation types and potential heavy tails.
+
+# Statistical Models and Prior Specifications
+
+## Candidate Model Hierarchy {#sec-candidate}
+
+Let $y_i = \log(\text{price}_i)$ denote the log nightly price of listing
+$i \in \{1, \dots, N\}$ located in neighborhood
+$j[i] \in \{1, \dots, J\}$ ($N = 3,000$, $J = 76$), and let
+$\mathbf{x}_i \in \mathbb{R}^9$ denote the vector of listing-level
+predictors listed in @tbl-vars.
+
+### Model 1 (M1): Pooled Linear Gaussian Baseline
+
+**M1** is a baseline linear regression that relates log nightly price to
+the listing characteristics described in @tbl-vars, using the same
+intercept and predictor slopes across all neighborhoods:
+$$y_i \mid \beta_0, \boldsymbol{\beta}, \sigma \sim \mathcal{N}(\mu_i, \sigma^2), \qquad \mu_i = \beta_0 + \mathbf{x}_i^\top \boldsymbol{\beta}.$$
+
+Here $\beta_0$ is the population intercept and $\boldsymbol{\beta}$
+contains the nine regression coefficients. The model assumes that
+log-prices follow a normal distribution around their predicted values
+($\mu_i$) with a single constant residual standard deviation ($\sigma$)
+for every listing. Location is represented only through radial distance
+from Piazza del Duomo (`dist_duomo_c`), so listings with identical
+predictor values receive the same predicted price distribution
+regardless of which NIL neighborhood they belong to.
+
+### Model 2 (M2): Hierarchical Varying-Intercept and Varying-Slope Gaussian Model
+
+**M2** extends M1 by allowing both the baseline price level (intercept)
+and the slope for guest capacity (`log2_acc_c`) to vary across the
+$J = 76$ NIL neighborhoods in the training sample, while keeping the
+remaining predictor slopes shared across the city:
+
+$$y_i \mid \mu_i,\sigma \sim \mathcal{N}(\mu_i,\sigma^2),$$
+
+$$\mu_i = (\beta_0+u_{0,j[i]}) + (\beta_{\mathrm{acc}}+u_{1,j[i]})\,\text{log2\_acc\_c}_i + \mathbf{x}_{i,-\mathrm{acc}}^\top \boldsymbol{\beta}_{-\mathrm{acc}}.$$
+
+Here $u_{0j}$ and $u_{1j}$ are the neighborhood-specific deviations from
+the population intercept $\beta_0$ and population capacity slope
+$\beta_{\mathrm{acc}}$ in neighborhood $j$. We model these group-level
+effects as draws from a shared bivariate normal distribution:
+
+$$\begin{pmatrix} u_{0j}\\ u_{1j} \end{pmatrix} \;\Big|\;\tau_0,\tau_1,\Omega \sim \mathcal{N}_2(\mathbf{0},\Sigma_u), \quad \Sigma_u = \operatorname{diag}(\tau_0,\tau_1)\, \Omega\, \operatorname{diag}(\tau_0,\tau_1), \quad \Omega = \begin{pmatrix} 1 & \rho \\ \rho & 1 \end{pmatrix},$$
+
+where $\tau_0$ and $\tau_1$ are the between-neighborhood standard
+deviations of the intercepts and capacity slopes, and $\Omega$ is their
+$2 \times 2$ correlation matrix with intercept–slope correlation $\rho$.
+Estimating $\tau_0$ and $\tau_1$ from the data induces partial pooling:
+neighborhoods with many listings rely mainly on their own data, whereas
+neighborhoods with very few listings are shrunk toward the city-wide
+average [@gelman2013bda, Ch. 5].
+
+### Model 3 (M3): Hierarchical Student-t Regression with Varying Scale
+
+**M3** extends M2 in two ways: it replaces the Gaussian observation
+model with a Student-$t$ distribution to accommodate heavy tails, and it
+allows the residual scale $\sigma_i$ to vary across listings as a
+function of covariates:
+
+$$y_i \mid \nu,\mu_i,\sigma_i \sim t_\nu(\mu_i,\sigma_i).$$
+
+The linear predictor for the location $\mu_i$ and the bivariate normal
+hierarchy for $(u_{0j}, u_{1j})^\top$ are identical to M2. The degrees
+of freedom parameter $\nu > 1$ controls tail heaviness: smaller values
+of $\nu$ produce heavier tails that reduce the influence of extreme
+observations on $\mu_i$, while as $\nu \to \infty$ the distribution
+approaches a Gaussian model.
+
+We model the log of the residual scale $\sigma_i$ using room type,
+distance from Piazza del Duomo, and guest capacity:
+
+$$\begin{aligned} \log(\sigma_i) = {} & \gamma_0 + \gamma_{\mathrm{priv}}\,\text{is\_private\_room}_i \\ & + \gamma_{\mathrm{dist}}\,\text{dist\_duomo\_c}_i + \gamma_{\mathrm{acc}}\,\text{log2\_acc\_c}_i. \end{aligned}$$
+
+This allows listings with different characteristics to have different
+dispersion around their predicted log-prices. The coefficients $\gamma$
+are shared across neighborhoods, and the logarithmic link ensures
+$\sigma_i > 0$. Note that for a Student-$t$ distribution with $\nu > 2$,
+$\sigma_i$ is a scale parameter rather than the residual standard
+deviation (which equals $\sigma_i \sqrt{\nu / (\nu - 2)}$).
+
+## Prior Specifications and Prior Predictive Checks
+
+Every parameter across all three models is assigned an explicit proper
+prior; no improper flat priors or hard `uniform(a, b)` bounds are used
+(@tbl-priors). We chose weakly informative priors based on general
+knowledge of urban accommodation prices, predictor scales, and
+regularization considerations. A published Milan market benchmark
+additionally supports the intercept’s approximate price scale. These
+priors downweight implausible parameter values and stabilize estimation
+while allowing the data to dominate where information is abundant.
+
+We write $\mathcal{N}(m, s^2)$ for a normal distribution with mean $m$
+and standard deviation $s$, and $\mathcal{N}^+(0, s^2)$ for a normal
+distribution $\mathcal{N}(0, s^2)$ truncated to positive values (in
+`brms` and Stan code, `normal(m, s)` takes the standard deviation $s$
+directly; `brms` automatically bounds standard deviations below at 0, so
+`normal(0, s)` on `class = "sd"` is a half-normal prior, and bounds
+$\nu$ below at 1):
+
+- **Internally centered location intercept (**$\tilde{\beta}_0$, all
+  models): We assign $\tilde{\beta}_0 \sim \mathcal{N}(5.0, 0.7^2)$.
+  @federproprieta2025 [p. 44] report an average nightly short-term
+  rental price of €171 in Milan, providing an external market benchmark.
+  We use the round center $5.0$ rather than $\log(171) \approx 5.14$,
+  given the broad prior SD of $0.7$. On the price scale, this implies a
+  prior median of $\exp(5.0) \approx €148$/night and a 95% prior
+  interval of $\exp(5.0 \pm 1.96 \times 0.7) \approx [€38, €585]$ per
+  night, covering reasonable baseline rates for a typical Milan listing
+  while remaining weakly informative.
+
+- **Population-level slopes** ($\beta_k$, all models): We use
+  $\beta_k \sim \mathcal{N}(0, 0.5^2)$ for all nine shared predictor
+  coefficients. Centering at zero avoids assuming a positive or negative
+  direction in advance, while a standard deviation of $0.5$ on the log
+  scale puts 95% prior probability on log-price changes between $-0.98$
+  and $+0.98$ (roughly $0.38\times$ to $2.66\times$ in price) per unit
+  change in a predictor. We chose this scale to allow substantial
+  associations while assigning progressively less prior probability to
+  more extreme multiplicative changes. The interpretation is specific to
+  each predictor’s coding: a unit increase represents, for example, one
+  additional bedroom, one additional kilometer, a doubling of guest
+  capacity, or a change from 0 to 1 for a binary indicator.
+
+- **Residual standard deviation** ($\sigma$, M1 and M2): We use
+  $\sigma \sim \operatorname{Exponential}(2)$ (rate $\lambda = 2$),
+  which respects positivity and has a prior mean of $0.50$ on the
+  log-price scale (95% prior interval $[0.01, 1.84]$). The rate of 2 was
+  chosen to favor moderate residual dispersion while retaining
+  substantial uncertainty. For context, a residual standard deviation of
+  0.5 on the log-price scale corresponds to a multiplicative factor of
+  approximately 1.65 for a one-standard-deviation departure from the
+  conditional median price.
+
+- **Between-neighborhood intercept SD** ($\tau_0$, M2 and M3): We use a
+  half-normal prior $\tau_0 \sim \mathcal{N}^+(0, 0.4^2)$, which favors
+  moderate between-neighborhood differences after controlling for
+  distance to the center, while allowing neighborhood premiums or
+  discounts of $\pm 0.8$ log-points if supported by the data. This
+  follows the weakly informative approach to hierarchical scale
+  parameters discussed by @gelman2006prior.
+
+- **Between-neighborhood capacity-slope SD** ($\tau_1$, M2 and M3): We
+  use $\tau_1 \sim \mathcal{N}^+(0, 0.25^2)$. The smaller scale reflects
+  that the effect of doubling guest capacity should vary less across
+  neighborhoods than baseline price levels, and helps regularize slopes
+  in neighborhoods with few listings.
+
+- **Neighborhood correlation matrix** ($\Omega$, M2 and M3): We assign
+  $\Omega \sim \operatorname{LKJ}(2)$ [@lewandowski2009lkj]; for a
+  $2 \times 2$ matrix this implies $p(\rho) \propto 1 - \rho^2$ for the
+  correlation $\rho \in [-1, 1]$, a weakly informative prior that
+  downweights extreme correlations near $\pm 1$.
+
+- **Internally centered log-scale intercept** ($\tilde{\gamma}_0$, M3):
+  We assign $\tilde{\gamma}_0 \sim \mathcal{N}(-1.0, 0.5^2)$ to the
+  internally centered intercept of the $\log(\sigma_i)$ submodel,
+  centering the baseline Student-$t$ scale around
+  $\exp(-1.0) \approx 0.37$ (95% prior interval $[0.14, 0.98]$).
+
+- **Log-scale slopes** ($\gamma_m$, M3): We use
+  $\gamma_m \sim \mathcal{N}(0, 0.3^2)$, centered at zero
+  (homoscedasticity) while allowing each predictor to scale residual
+  dispersion up or down by roughly $1.8\times$
+  ($\exp(\pm 1.96 \times 0.3)$).
+
+- **Degrees of freedom** ($\nu$, M3): We use
+  $\nu \sim \operatorname{Gamma}(2, 0.1)$ truncated to $\nu > 1$ (the
+  default weakly informative prior in `brms`, proposed by
+  @juarez2010student), which places prior mass across both heavy-tailed
+  ($\nu < 10$) and near-Gaussian ($\nu > 30$) regimes while ensuring the
+  conditional mean exists.
+
+Under the default `brms` parameterization (`center = TRUE`), priors with
+`class = "Intercept"` (for both the location $\mu_i$ and log-scale
+$\log(\sigma_i)$ submodels) apply to the internally centered intercepts
+$\tilde{\beta}_0$ and $\tilde{\gamma}_0$, where all population-level
+predictors (both continuous and binary) are centered at their
+training-sample means. By contrast, $\beta_0$ and $\gamma_0$ in
+@sec-candidate and Table 6 denote the intercepts evaluated at the
+reference profile ($\mathbf{x} = \mathbf{0}$, Table 2).
+
+```{r}
+#| label: tbl-priors
+#| tbl-cap: "Explicit prior specifications across all parameters of Models M1, M2, M3."
+tibble(
+  Parameter = c(
+    "Internally centered location intercept",
+    "Location slopes (beta_k)",
+    "Residual SD (sigma)",
+    "NIL intercept SD (tau_0)",
+    "NIL log2(acc) slope SD (tau_1)",
+    "NIL correlation matrix (Omega)",
+    "Internally centered log-scale intercept",
+    "Log-scale slopes (gamma_m)",
+    "Degrees of freedom (nu > 1)"
+  ),
+  brms_Class = c(
+    "class = 'Intercept'",
+    "class = 'b'",
+    "class = 'sigma'",
+    "class = 'sd', coef = 'Intercept', group = 'nil'",
+    "class = 'sd', coef = 'log2_acc_c', group = 'nil'",
+    "class = 'cor', group = 'nil'",
+    "class = 'Intercept', dpar = 'sigma'",
+    "class = 'b', dpar = 'sigma'",
+    "class = 'nu'"
+  ),
+  Prior_Distribution = c(
+    "Normal(5.0, 0.7)",
+    "Normal(0, 0.5)",
+    "Exponential(2)",
+    "Half-Normal(0, 0.4)",
+    "Half-Normal(0, 0.25)",
+    "LKJ(2)",
+    "Normal(-1.0, 0.5)",
+    "Normal(0, 0.3)",
+    "Gamma(2, 0.1)"
+  ),
+  Models = c("M1, M2, M3", "M1, M2, M3", "M1, M2", "M2, M3", "M2, M3", "M2, M3", "M3", "M3", "M3")
+) |>
+  bda_kable(
+    col.names = c("Parameter", "brms Specification", "Prior (brms notation)", "Applies To"),
+    font_size = 8.4,
+    scale = TRUE
+  )
+```
+
+To check what these priors imply jointly before fitting to the observed
+prices, we generated 2,000 prior predictive draws per model with
+`sample_prior = "only"` and overlay 200 simulated datasets in
+@fig-prior-pc. For each draw, parameters are sampled from their priors
+and synthetic log-prices $\tilde{y}$ are generated from the observation
+model.
+
+```{r}
+#| label: fig-prior-pc
+#| fig-cap: "Prior predictive checks (sample_prior = 'only', 200 of 2,000 draws per model) comparing simulated prior predictive densities against the observed Milan log-price distribution y; dashed vertical lines mark the €20 and €2,000 filter bounds."
+#| out-width: "100%"
+knitr::include_graphics(fig_path("fig2_prior_pc"))
+```
+
+As shown in @fig-prior-pc, the prior predictive distributions broadly
+cover the observed log-price range ($y \in [3.56, 7.57]$, within the
+filtered window $[\log(20), \log(2000)] \approx [3.0, 7.6]$) and are
+substantially wider than the observed distribution. These checks
+illustrate the joint implications of the prior specifications; posterior
+sensitivity to the priors is assessed separately in @sec-psa.
+
+# Model Code and MCMC Inference Details
+
+All models were implemented in R using `brms` [@burkner2017brms;
+@burkner2018distributional] with the `CmdStanR` backend. Software
+versions are also reported in the appendix.
+
+Below, we show the model formula, prior specification, and MCMC sampling
+call for **M3**; complete code for **M1**, **M2**, prior predictive
+simulations, and sensitivity checks is provided in Appendix A.
+
+``` r
+# Formula for Model M3: Hierarchical Distributional Student-t
+f3 <- bf(
+  log_price ~ 1 + log2_acc_c + bedrooms_c + bathrooms_c + is_private_room +
+    dist_duomo_c + has_elevator + is_superhost + is_multi_host + log_reviews_c +
+    (1 + log2_acc_c | nil),
+  sigma ~ 1 + is_private_room + dist_duomo_c + log2_acc_c,
+  family = student()
+)
+
+# Explicit priors for every parameter class (zero flat priors)
+p3 <- c(
+  prior(normal(5.0, 0.7),  class = "Intercept"),
+  prior(normal(0, 0.5),    class = "b"),
+  prior(normal(0, 0.4),    class = "sd", coef = "Intercept", group = "nil"),
+  prior(normal(0, 0.25),   class = "sd", coef = "log2_acc_c", group = "nil"),
+  prior(lkj(2),            class = "cor", group = "nil"),
+  prior(normal(-1.0, 0.5), class = "Intercept", dpar = "sigma"),
+  prior(normal(0, 0.3),    class = "b", dpar = "sigma"),
+  prior(gamma(2, 0.1),     class = "nu")
+)
+
+# Dynamic HMC / NUTS sampling via CmdStanR
+m3 <- brm(
+  formula = f3, data = d_train, prior = p3,
+  chains = 4, iter = 4000, warmup = 2000,
+  control = list(adapt_delta = 0.95),
+  backend = "cmdstanr", cores = 4, seed = 2026
+)
+```
+
+For each model, we ran 4 parallel Markov chains initialized from random
+starting values so that between-chain agreement could be checked with
+split-$\widehat{R}$. For **M1** and **M2**, each chain ran for 2,000
+iterations (1,000 warmup discarded), yielding 4,000 post-warmup draws.
+For **M3**, an initial 2,000-iteration run produced a slightly elevated
+$\widehat{R} = 1.013$ on the small varying-slope standard deviation
+$\tau_1$ (`sd_nil__log2_acc_c`), so we increased **M3** to 4,000
+iterations per chain (2,000 warmup discarded), yielding 8,000
+post-warmup posterior draws and ensuring clean convergence across all
+parameters.
+
+In the hierarchical models (**M2** and **M3**), `brms` uses a
+non-centered parameterization of the group-level effects to reduce
+posterior correlation between the hyperparameters and neighborhood
+effects. We also set `adapt_delta = 0.95` (instead of the default
+`0.80`) so the sampler targets a higher acceptance rate during warmup
+adaptation, resulting in a smaller step size and avoiding divergent
+transitions during sampling. A fixed seed (`seed = 2026`) was used for
+reproducibility.
+
+# Convergence Diagnostics
+
+We checked MCMC convergence for all three models using rank-normalized
+split-$\widehat{R}$, bulk and tail effective sample sizes (Bulk-ESS and
+Tail-ESS) [@vehtari2021rhat], divergent transitions, maximum treedepth,
+and the energy Bayesian fraction of missing information (E-BFMI). In
+brief, $\widehat{R}$ compares variance between chains to variance within
+chains, while Bulk-ESS and Tail-ESS measure how many independent draws
+the correlated MCMC chains are equivalent to when estimating central
+summaries and tail quantiles, respectively.
+
+@tbl-diag reports these diagnostics across all fitted models (4,000
+post-warmup draws for **M1** and **M2**; 8,000 for **M3**, across 4
+chains). Summaries (`Max R-hat`, `Min Bulk-ESS`, `Med Bulk-ESS`, and
+`Min Tail-ESS`) are computed across all model parameters, and `TD hits`
+counts transitions reaching the maximum treedepth limit of 10.
+
+```{r}
+#| label: tbl-diag
+#| tbl-cap: "Summary of HMC convergence diagnostics for all fitted models (4 chains each). All final fits use adapt_delta = 0.95; M1, M2, and the two initial runs have 4,000 post-warmup draws, and the final M3 fit has 8,000."
+res$diag_table |>
+  mutate(
+    Model = c(
+      "M1: Pooled Gaussian",
+      "M2 initial run (adapt_delta = 0.80)",
+      "M2: Hierarchical Gaussian",
+      "M3 initial run (2,000 iterations)",
+      "M3: Distributional Student-t"
+    ),
+    Max_Rhat = sprintf("%.3f", Max_Rhat),
+    across(c(Min_ESS_Bulk, Median_ESS_Bulk, Min_ESS_Tail),
+           ~ formatC(round(.x, -1), format = "d", big.mark = ","))
+  ) |>
+  bda_kable(
+    col.names = c("Model", "Divergences", "Max TD", "TD hits", "Max R-hat", "Min Bulk-ESS", "Med. Bulk-ESS", "Min Tail-ESS"),
+    align = c("l", "r", "r", "r", "r", "r", "r", "r"),
+    font_size = 8.6,
+    scale = TRUE
+  )
+```
+
+When **M2** was first fitted with the default `adapt_delta = 0.80`, the
+sampler produced 1 divergent transition after warmup (@tbl-diag, row 2).
+A divergence occurs when the numerical trajectory in Stan cannot
+accurately follow the local posterior geometry. Increasing `adapt_delta`
+from `0.80` to `0.95` leads Stan to adapt a smaller step size during
+warmup and eliminated the observed divergence in the refitted **M2**
+model. We also fitted **M3** with `adapt_delta = 0.95` (and increased
+**M3** to 4,000 iterations per chain after a 2,000-iteration run left
+$\widehat{R} = 1.013$ on $\tau_1$). In the final fits of **M1**, **M2**,
+and **M3**, there were 0 divergent transitions. Maximum treedepths
+ranged from 4 to 5, with no transitions reaching the limit of 10,
+indicating that sampling trajectories were not curtailed by the
+maximum-treedepth limit. E-BFMI exceeded the usual warning threshold of
+0.3 in every chain (minimum 0.66, in **M2**), so there was no sign of
+inefficient exploration of the energy distribution.
+
+Effective sample sizes in the final fits were also above the usual
+guideline of 400 (100 per chain). Minimum Bulk-ESS values were 3,740 for
+**M1**, 570 for **M2**, and 1,310 for **M3**, while minimum Tail-ESS
+values were at least 1,040 across all models. As expected, the
+hierarchical models have lower minimum ESS than **M1** because the
+hyperparameters governing small-group variation (such as $\tau_1$) mix
+more slowly than population-level regression slopes.
+
+Across all final models, the rank-normalized split-$\widehat{R}$ values
+satisfy the convergence criterion $\widehat{R} < 1.01$ (@tbl-diag), with
+maximum values of $1.003$ for **M1**, $1.009$ for **M2**, and $1.003$
+for **M3**. We also inspect the parameter-level diagnostics visually in
+@fig-diag to verify that sampling was reliable across all individual
+parameters.
+
+```{r}
+#| label: fig-diag
+#| fig-cap: "Convergence diagnostics: (A) split-Rhat versus Bulk-ESS across all parameters of M1, M2, and M3; (B) 4-chain rank-uniformity histograms for core location, varying-slope SD, scale, and tail parameters of M3."
+#| out-width: "100%"
+knitr::include_graphics(fig_path("fig3_mcmc_diagnostics"))
+```
+
+In @fig-diag A, each point represents one parameter; points further to
+the right have higher Bulk-ESS, and points lower on the vertical axis
+have $\widehat{R}$ closer to 1. Every parameter sits below
+$\widehat{R} = 1.01$ and above the Bulk-ESS $= 400$ reference line, with
+nearly all parameters above Bulk-ESS $= 1,000$. @fig-diag B shows rank
+histograms [@vehtari2021rhat] across the four chains for four key
+parameters of **M3** ($\beta_0$, the slowest-mixing hierarchical
+parameter $\tau_1$, $\gamma_{\mathrm{priv}}$, and $\nu$). In each panel,
+pooled draws are ranked and displayed by chain; the approximately
+uniform, overlapping rank histograms suggest that the four chains
+explore similar marginal posterior distributions for the parameters
+shown. Together with zero divergences and large ESS, this indicates that
+the posterior draws are reliable for inference and model comparison.
+
+# Posterior Predictive Checks and Model Refinement {#sec-ppc}
+
+Because $y_i = \log(\text{price}_i)$ is continuous, we assessed all
+three models using posterior predictive kernel density overlays and a
+quantile-based tail statistic (@fig-ppc), following
+@gabry2019visualization. Because **M1** shares **M2**'s homoscedastic
+Gaussian observation model and already exhibited the same central-peak
+and tail-spread misfit in @fig-ppc, we show the PSIS-LOO-PIT calibration
+check for all three models but focus the room-type dispersion check
+(@fig-loopit) on comparing **M2** directly against **M3**. Replicated
+datasets were generated using the estimation sample's covariates,
+including observation-level variability.
+
+```{r}
+#| label: fig-ppc
+#| fig-cap: "Posterior predictive checks across M1, M2, and M3. Top row: kernel density overlays of 50 posterior predictive datasets y_rep (light blue curves) against observed log-prices y (dark curve). Bottom row: posterior predictive distributions of the quantile-based Tail-to-Bulk Ratio T(y_rep) = (Q99 - Q01) / IQR compared to observed T(y) = 4.55 (red vertical line)."
+#| out-width: "100%"
+knitr::include_graphics(fig_path("fig4_ppc_comparison"))
+```
+
+**Central concentration and tail spread.** In @fig-ppc (top row), **M1**
+and **M2** underestimate the observed density peak around
+$\log(\mathrm{price}) \approx 5.1$ (€165) and overestimate density in
+the surrounding shoulders. Adding neighborhood-specific intercepts and
+capacity slopes in **M2** does not remove this discrepancy. Both models
+retain a common Gaussian residual standard deviation, with posterior
+means of approximately $0.40$ and $0.39$, respectively. The replicated
+distributions suggest difficulty accommodating tail observations while
+preserving the observed central concentration.
+
+We quantify tail spread relative to the center using the quantile ratio
+$$T(y) = \frac{Q_{0.99}(y) - Q_{0.01}(y)}{Q_{0.75}(y) - Q_{0.25}(y)}.$$
+We use this quantile-based measure rather than moment-based kurtosis
+because heavy-tailed Student-$t$ distributions have no finite fourth
+moment when $\nu \le 4$. In @fig-ppc (bottom row), **M1** and **M2**
+generate ratios concentrated around $3.6$, compared with the observed
+$T(y) = 4.55$, thus underestimating tail spread relative to the central
+bulk. **M3** reproduces the density peak more closely and includes the
+observed ratio within its predictive distribution, although toward its
+upper tail.
+
+```{r}
+#| label: fig-loopit
+#| fig-cap: "Calibration and heteroscedasticity checks: (A1–A3) LOO-PIT ECDF difference plots with 99% simultaneous confidence bands for M1, M2, and M3; (B) posterior predictive standard deviation of log-price by room type compared with the observed group SD (red dashed lines)."
+#| out-width: "100%"
+knitr::include_graphics(fig_path("fig5_disp_and_loopit"))
+```
+
+**Calibration and dispersion by room type.** For each listing, the
+PSIS-LOO probability integral transform (LOO-PIT) value is the
+predictive probability, under the model fitted without that listing, of
+a log-price at or below the observed one; for a well-calibrated model
+these values are uniform on $[0, 1]$. @fig-loopit A plots the difference
+between the empirical CDF of the LOO-PIT values and the uniform CDF
+(vertical axis), together with 99% simultaneous confidence bands
+\[@sailynoja2022pit\]; for a calibrated model the difference stays
+inside the band. **M1** and **M2** leave the band with a pronounced
+S-shaped pattern (@fig-loopit A1–A2): PIT values pile up in the middle
+of the unit interval, meaning that their central predictive intervals
+are too wide, while the most extreme high prices fall in the upper tail
+more often than expected. Together with the tail discrepancy in
+@fig-ppc, this indicates an inadequate balance between central
+concentration and tail spread. **M3** stays inside the band over the
+bulk of the distribution (@fig-loopit A3) but still leaves it at both
+extremes (PIT below about 0.09 and above about 0.97): low prices fall in
+its lower predictive tail less often than expected and high prices fall
+in its upper tail more often, pointing to residual right-skewness that a
+symmetric Student-$t$ cannot represent (see @sec-limitations).
+
+@fig-loopit B additionally shows that **M2** underestimates private-room
+log-price dispersion: replicated standard deviations concentrate around
+$0.48$, compared with the observed $0.61$. **M3** produces values much
+more compatible with the observed dispersion, while the difference
+between models is less pronounced for entire homes/apartments. Note that
+these statistics measure overall within-room-type dispersion across
+replicated outcomes—including differences in predicted locations
+$\mu_i$—rather than the residual scale parameter alone.
+
+**Model refinement.** These checks motivated **M3**'s Student-$t$
+observation model and covariate-dependent scale. The estimated degrees
+of freedom are approximately $3.4$ (90% credible interval $[3.1, 3.8]$),
+supporting heavier tails than a Gaussian distribution. Across the checks
+shown, **M3** improves central concentration, relative tail spread,
+calibration, and private-room dispersion. Because the observation family
+and scale structure change together between **M2** and **M3**, their
+individual contributions cannot be isolated from this comparison alone.
+These diagnostics support **M3**'s greater distributional flexibility,
+while out-of-sample predictive performance and final model preference
+are evaluated in @sec-comparison.
+
+# Prior Sensitivity Analysis {#sec-psa}
+
+We assessed sensitivity to prior choices for **M1**, **M2**, and **M3**
+using two complementary approaches: power-scaling diagnostics to examine
+the effect of perturbing the original prior and likelihood, and explicit
+MCMC refits to assess larger changes in prior specification.
+
+**Power-scaling.** Using the `priorsense` package
+[@kallioinen2024priorsense], we separately raised the prior and
+likelihood to a power $\alpha$, evaluating local perturbations around
+$\alpha = 1$ (the original posterior) using the package's default
+settings. The perturbed posteriors were approximated using
+Pareto-smoothed importance sampling of the existing posterior draws.
+Sensitivity was summarized using indices based on the gradient of the
+Cumulative Jensen–Shannon Distance (CJSD), with larger values indicating
+greater posterior sensitivity. We used $0.05$ as a diagnostic reference
+threshold.
+
+**Alternative-prior refits.** We also refitted each model under tighter
+and wider prior specifications, using the same data and model structure
+(complete prior definitions and code in Appendix A). For the location
+coefficients, the original $\mathcal{N}(0, 0.50^2)$ prior was replaced
+by $\mathcal{N}(0, 0.20^2)$ or $\mathcal{N}(0, 1.50^2)$. For the
+neighborhood-intercept SD, $\tau_0$, the half-normal prior scale changed
+from $0.40$ to $0.15$ or $1.00$. These alternatives span a 7.5-fold
+change in coefficient prior SD and approximately a 6.7-fold change in
+the prior scale for $\tau_0$. In **M3**, the original
+$\operatorname{Gamma}(2, 0.1)$ prior on $\nu$ was replaced by
+$\operatorname{Gamma}(4, 0.2)$ or $\operatorname{Gamma}(2, 0.05)$
+(shape–rate parameterization), while the priors on the intercept,
+residual scale $\sigma$, $\tau_1$, correlation matrix $\Omega$
+($\operatorname{LKJ}(4)$ vs. $\operatorname{LKJ}(1)$), and log-scale
+coefficients were similarly tightened and widened. All six
+alternative-prior refits converged cleanly (0 divergent transitions,
+maximum treedepth $\le 6$ with no transitions reaching the limit of 10,
+$\max \widehat{R} \le 1.007$, minimum Bulk-ESS $\ge 500$, and minimum
+Tail-ESS $\ge 920$).
+
+```{r}
+#| label: fig-sens
+#| fig-cap: "Prior sensitivity analysis for M1, M2, and M3: (A) CJSD-based prior-sensitivity indices across all population-level, hierarchical, scale, and tail parameters, with the diagnostic reference threshold at 0.05; (B) posterior means and 90% credible intervals under tighter, baseline, and wider prior specifications."
+#| out-width: "100%"
+knitr::include_graphics(fig_path("fig6_sensitivity"))
+```
+
+**Power-scaling results.** Prior-sensitivity indices were below $0.05$
+for all parameters in all three models (@fig-sens A). The largest
+observed index was `r sprintf("%.3f", ps_max_prior)`, and `priorsense`
+flagged no potential prior–data conflict (`diagnosis = "-"`). As
+expected, the largest indices belonged to the least directly informed
+parameters: the NIL intercept–slope correlation $\rho$ ($0.038$ in
+**M2** and $0.032$ in **M3**) and the log-scale submodel of **M3**
+($\gamma_{\mathrm{priv}}$ $0.036$, $\gamma_0$ $0.024$,
+$\gamma_{\mathrm{acc}}$ $0.017$, $\gamma_{\mathrm{dist}}$ $0.006$).
+Indices for all location coefficients, for the variance parameters
+$\sigma$, $\tau_0$, and $\tau_1$, and for $\nu$ stayed below $0.013$.
+Likelihood-sensitivity indices were substantially higher, ranging from
+`r sprintf("%.2f", ps_min_lik)` to `r sprintf("%.2f", ps_max_lik)`.
+Together, these results are consistent with the data providing strong
+information relative to the priors under local power-scaling
+perturbations.
+
+**Refit results.** @fig-sens B compares posterior means and 90% credible
+intervals for primary parameters under the three prior specifications,
+and Appendix B (@tbl-app-sens) reports the corresponding numerical
+values for key parameters of all three models, including the weakly
+identified correlation $\rho$ and the private-room log-scale slope
+$\gamma_{\mathrm{priv}}$. For all primary location and variance
+parameters, shifts across prior regimes are negligible relative to the
+posterior standard deviations. In **M1** and **M2**, posterior means for
+the reported location coefficients vary by at most $0.002$ and $0.003$,
+respectively, while $\sigma$ remains unchanged at three decimal places
+($0.402$ in **M1** and $0.386$ in **M2**; varying by at most $0.0002$ at
+four decimal places in @tbl-app-sens). In **M3**, the posterior mean of
+the distance coefficient stays near $-0.0894$
+($\text{SD} \approx 0.0077$), the private-room location coefficient
+stays within $0.002$ of $-0.178$ ($\text{SD} \approx 0.025$), $\tau_0$
+stays within $0.001$ of $0.114$ ($\text{SD} \approx 0.014$), and $\nu$
+stays within $0.05$ of $3.42$ ($\text{SD} \approx 0.23$), with virtually
+unchanged posterior SDs across specifications. As expected from the
+power-scaling diagnostics, the two parameters with the highest prior
+sensitivity respond most visibly. The posterior of the weakly identified
+correlation $\rho$ mainly changes in width (posterior SD $0.27$, $0.33$,
+and $0.43$ in **M3** under $\operatorname{LKJ}(4)$,
+$\operatorname{LKJ}(2)$, and $\operatorname{LKJ}(1)$), while its mean
+stays between $-0.15$ and $-0.08$. The private-room log-scale slope
+$\gamma_{\mathrm{priv}}$, informed by only 281 private-room listings,
+shrinks from $0.32$ to $0.28$ (about $0.6$ posterior SD) under the tight
+$\mathcal{N}(0, 0.15^2)$ prior but remains clearly positive
+(@tbl-app-sens).
+
+Both approaches therefore confirm that the main pricing, hierarchical,
+and tail inferences are robust to substantial changes in prior
+specification, while transparently identifying where the data carry less
+information (such as $\rho$ and the log-scale submodel).
+
+# Model Comparison and Substantive Pricing Results {#sec-comparison}
+
+## Predictive Comparison via PSIS-LOO-CV and Held-Out Test-Set Evaluation
+
+We compared the predictive performance of **M1**, **M2**, and **M3**
+using Pareto-Smoothed Importance Sampling Leave-One-Out Cross-Validation
+(PSIS-LOO-CV; @vehtari2017psis) on the $N = 3,000$ estimation-sample
+listings, supplemented by Euro-scale prediction errors and predictive
+interval coverage and width on the $N_{\text{test}} = 15,949$ held-out
+listings from the same Milan snapshot (@tbl-loo and @fig-loo).
+
+```{r}
+#| label: tbl-loo
+#| tbl-cap: 'PSIS-LOO-CV comparison on the estimation sample ($N = 3{,}000$) and held-out performance on the test set ($N_{\text{test}} = 15{,}949$). MedAE: median absolute error of the posterior predictive median (€/night); 90% cov.: empirical coverage of 90% predictive intervals.'
+tibble(
+  Model = c("M3: Distributional Student-t", "M2: Hierarchical Gaussian", "M1: Pooled Gaussian"),
+  elpd_loo = c(
+    sprintf("%.0f (%.0f)", res$loo3$estimates["elpd_loo", "Estimate"], res$loo3$estimates["elpd_loo", "SE"]),
+    sprintf("%.0f (%.0f)", res$loo2$estimates["elpd_loo", "Estimate"], res$loo2$estimates["elpd_loo", "SE"]),
+    sprintf("%.0f (%.0f)", res$loo1$estimates["elpd_loo", "Estimate"], res$loo1$estimates["elpd_loo", "SE"])
+  ),
+  elpd_diff = c(
+    "0 (0)",
+    sprintf("%.0f (%.0f)", res$loo_comp["m2", "elpd_diff"], res$loo_comp["m2", "se_diff"]),
+    sprintf("%.0f (%.0f)", res$loo_comp["m1", "elpd_diff"], res$loo_comp["m1", "se_diff"])
+  ),
+  p_loo = c(
+    sprintf("%.1f (%.1f)", res$loo3$estimates["p_loo", "Estimate"], res$loo3$estimates["p_loo", "SE"]),
+    sprintf("%.1f (%.1f)", res$loo2$estimates["p_loo", "Estimate"], res$loo2$estimates["p_loo", "SE"]),
+    sprintf("%.1f (%.1f)", res$loo1$estimates["p_loo", "Estimate"], res$loo1$estimates["p_loo", "SE"])
+  ),
+  k_gt_07 = c(
+    sprintf("%d / 3,000", sum(res$loo3$diagnostics$pareto_k > 0.7)),
+    sprintf("%d / 3,000", sum(res$loo2$diagnostics$pareto_k > 0.7)),
+    sprintf("%d / 3,000", sum(res$loo1$diagnostics$pareto_k > 0.7))
+  ),
+  MedAE_EUR = c(
+    sprintf("€%.1f", ho_m3$MedAE_EUR),
+    sprintf("€%.1f", ho_m2$MedAE_EUR),
+    sprintf("€%.1f", ho_m1$MedAE_EUR)
+  ),
+  Cov90 = c(
+    sprintf("%.1f%%", ho_m3$Cov_90_Pct),
+    sprintf("%.1f%%", ho_m2$Cov_90_Pct),
+    sprintf("%.1f%%", ho_m1$Cov_90_Pct)
+  ),
+  Width90 = c(
+    sprintf("€%.0f", ho_m3$Mean_90_Width_EUR),
+    sprintf("€%.0f", ho_m2$Mean_90_Width_EUR),
+    sprintf("€%.0f", ho_m1$Mean_90_Width_EUR)
+  )
+) |>
+  bda_kable(
+        col.names = c("Model", "elpd_loo (SE)", "elpd diff. (SE)", "p_loo (SE)", "Pareto k > 0.7", "MedAE", "90% cov.", "Mean 90% width"),
+    align = c("l", "r", "r", "r", "r", "r", "r", "r"),
+    font_size = 8.8,
+    scale = TRUE
+  )
+```
+
+```{r}
+#| label: fig-loo
+#| fig-cap: "Model comparison: (A) PSIS-LOO-CV expected log pointwise predictive density differences relative to M3 (±2 SE); (B) held-out test-set evaluation on 15,949 Milan listings comparing empirical 90% interval coverage against mean Euro interval width."
+#| out-width: "100%"
+knitr::include_graphics(fig_path("fig7_loo_and_holdout"))
+```
+
+**PSIS-LOO diagnostics.** No Pareto-$\hat{k}$ values exceeded $0.7$ in
+any model (maximum $\hat{k} = 0.23$ in **M1**, $0.65$ in **M2** with one
+observation above $0.5$, and $0.42$ in **M3**, where all values were
+below $0.5$). Moreover, the Monte Carlo standard error of
+$\widehat{\text{elpd}}_{\text{loo}}$ was approximately $0.1$ for all
+three models—negligible compared with the estimation SEs ($57$–$74$) and
+pairwise model differences ($99$–$409$). These diagnostics support the
+reliability of the PSIS approximation for the reported comparisons.
+
+**Predictive performance and complexity.** **M3** achieved the highest
+estimated expected log pointwise predictive density, followed by **M2**
+and **M1**. Introducing neighborhood-specific intercepts and capacity
+slopes in **M2** improved $\widehat{\text{elpd}}_{\text{loo}}$ by $+99$
+($\text{SE} = 16$) relative to **M1**. Extending **M2** to the
+distributional Student-$t$ specification in **M3** produced a further
+improvement of $+310$ ($\text{SE} = 38$), giving a total advantage of
+$+409$ ($\text{SE} = 35$) over **M1**. These differences are large
+relative to their standard errors, supporting a clear predictive
+preference for **M3** among the candidate models (@fig-loo A displays
+the differences relative to **M3** with $\pm 2\text{ SE}$ bars).
+
+Estimated effective complexity, measured by $p_{\text{loo}}$, increased
+from $13.8$ in **M1** to $65.8$ in **M2** and $75.5$ in **M3**. In
+**M2**, $p_{\text{loo}} = 65.8$ is substantially below its $166$ nominal
+parameters ($10$ fixed effects, $152$ group-level effects, and $4$
+variance/correlation parameters), consistent with the regularization
+provided by hierarchical partial pooling. Conversely,
+$p_{\text{loo}} = 13.8$ for **M1** exceeds its 11 parameters, which for
+a non-hierarchical model is a warning sign of misspecification according
+to the `loo` documentation, in line with the posterior predictive checks
+in @sec-ppc. The LOO comparison indicates that **M3**'s additional
+flexibility improves out-of-sample predictive density; however, because
+**M3** changes both the observation family (Student-$t$) and the scale
+structure (covariate-dependent $\sigma_i$) simultaneously, this
+comparison evaluates their combined benefit rather than isolating each
+component individually.
+
+**Held-out prediction accuracy and interval calibration.** On the
+$15,949$ held-out listings, predictions for the $11$ NILs absent from
+the estimation sample ($40$ test listings in total) draw new
+neighborhood intercepts and capacity slopes jointly from the estimated
+bivariate normal population distribution
+$(u_{0,\text{new}}, u_{1,\text{new}})^\top \sim \mathcal{N}_2(\mathbf{0}, \Sigma_u)$.
+Euro-scale point predictions are computed as posterior predictive
+medians, which remain well-defined under heavy tails (under a
+Student-$t$ model for log-price, the predictive mean on the euro scale,
+$\mathbb{E}[\exp(\tilde{y})]$, is infinite). **M3** achieved the lowest
+median absolute error at **€34.3/night** (median absolute percentage
+error $20.9\%$), compared with €36.2 ($21.6\%$) for **M2** and €38.2
+($22.7\%$) for **M1**. Its 90% posterior predictive intervals attained
+an empirical coverage of $90.1\%$ on the test set, compared with
+$92.2\%$ for **M2** and $91.9\%$ for **M1**, while averaging €232 in
+width—€31 to €39 narrower than **M2** (€263) and **M1** (€271; @fig-loo
+B). For the central 50% predictive intervals, **M1** and **M2** covered
+$58.0\%$ and $58.7\%$ of test prices, respectively, indicating overly
+wide central intervals consistent with the central calibration issues
+identified in the posterior predictive checks (@sec-ppc). **M3**'s
+central 50% predictive intervals covered $47.0\%$ of test prices,
+indicating modest undercoverage, but closer agreement with the nominal
+level than the Gaussian models.
+
+**Model selection and evaluation scope.** Weighing predictive
+performance, simplicity, interpretability, and alignment with our
+research objectives, we select Model **M3** as our preferred model.
+Although **M3** is less simple than **M1** and **M2** (adding the tail
+parameter $\nu$ and a four-parameter log-scale submodel, increasing
+$p_{\text{loo}}$ from $65.8$ to $75.5$), the added complexity yields
+substantial gains in LOO predictive density, lower held-out Euro error,
+and a markedly better balance between predictive interval coverage and
+width. At the same time, **M3** retains the same interpretable hedonic
+location and NIL random-effects structure as **M2**, provides
+substantively interpretable dispersion parameters, and directly
+addresses RQ3. These held-out results evaluate listings from the same
+September 2026 Milan snapshot and aggregate over both represented NILs
+and the $11$ NILs absent from the estimation sample; likewise, aggregate
+coverage close to $90\%$ does not guarantee identical calibration within
+every individual neighborhood, room type, or price tier.
+
+## Substantive Findings on Milan's Short-Term Rental Market
+
+@tbl-m3-post summarizes the posterior distributions of **M3**'s
+parameters (with reporting precision verified against MCSE), while
+@fig-milan A displays posterior medians and credible intervals for the
+corresponding percentage price associations. For the location
+coefficients, $100 \times (e^\beta - 1)\%$ expresses the estimated
+percentage change in the conditional median nightly price for a one-unit
+increase in a predictor, holding the other modeled characteristics
+constant; these estimates describe conditional associations rather than
+causal effects. Neighborhood-specific capacity slopes are discussed
+separately below.
+
+```{r}
+#| label: tbl-m3-post
+#| tbl-cap: "Posterior summary for preferred Model M3 (values rounded to 2 significant digits of posterior SD, matching decimal precision across mean, SD, and 90% CI; verified against MCSE; percentage associations show posterior medians)."
+fmt_pct <- function(v, digits = 1) {
+  val <- m3_get(v)$pct_med
+  sprintf(paste0("%+.", digits, "f%%"), val)
+}
+
+m3_labels <- c(
+  "Baseline Intercept (beta_0)",
+  "Doubling Capacity: log2(accommodates) (beta_acc)",
+  "Extra Bedroom (beta_bed)",
+  "Extra Bathroom (beta_bath)",
+  "Private Room vs. Entire Apt (beta_priv)",
+  "Distance from Duomo in km (beta_dist)",
+  "Building Has Elevator (beta_elev)",
+  "Superhost Status (beta_super)",
+  "Multi-Listing Host (beta_multi)",
+  "Log Review Volume: log(1 + reviews) (beta_rev)",
+  "Log-Scale Intercept (gamma_0)",
+  "Log-Scale: Private Room (gamma_priv)",
+  "Log-Scale: Distance from Duomo (gamma_dist)",
+  "Log-Scale: log2(accommodates) (gamma_acc)",
+  "Between-NIL Intercept SD (tau_0)",
+  "Between-NIL Capacity Slope SD (tau_1)",
+  "NIL Intercept-Slope Correlation (rho)",
+  "Student-t Degrees of Freedom (nu)"
+)
+
+m3_interp <- c(
+  sprintf("€%.0f/night median for reference profile (u_0j = 0)", exp(m3_get("b_Intercept")$median)),
+  paste0(fmt_pct("b_log2_acc_c"), " per 2x guest capacity"),
+  paste0(fmt_pct("b_bedrooms_c"), " per extra bedroom"),
+  paste0(fmt_pct("b_bathrooms_c"), " per extra bathroom"),
+  paste0(fmt_pct("b_is_private_room"), " vs. entire home/apt"),
+  paste0(fmt_pct("b_dist_duomo_c"), " per km from Duomo"),
+  paste0(fmt_pct("b_has_elevator"), " when elevator listed"),
+  sprintf("%s (P(beta > 0) = %.2f; 90%% CI includes 0)", fmt_pct("b_is_superhost"), p_super_pos),
+  paste0(fmt_pct("b_is_multi_host"), " (small; 90% CI straddles 0)"),
+  paste0(fmt_pct("b_log_reviews_c"), " per +1 unit log(1 + reviews)"),
+  sprintf("Baseline log-price scale sigma_0 = %.2f", exp(m3_get("b_sigma_Intercept")$median)),
+  sprintf("%+.0f%% larger residual scale (private rooms)", m3_get("b_sigma_is_private_room")$pct_med),
+  sprintf("%.1f%% smaller residual scale per km", abs(m3_get("b_sigma_dist_duomo_c")$pct_med)),
+  sprintf("%+.1f%% larger residual scale per 2x capacity", m3_get("b_sigma_log2_acc_c")$pct_med),
+  sprintf("NIL shift of +/-1 SD: %.0f%% to +%.0f%% in price",
+          100 * (exp(-m3_get("sd_nil__Intercept")$mean) - 1),
+          100 * (exp(m3_get("sd_nil__Intercept")$mean) - 1)),
+  "Cross-NIL capacity-slope SD (small, uncertain)",
+  "Imprecisely estimated (wide 90% CI)",
+  sprintf("Heavy tails (P(nu <= 4) = %.2f)", p_nu_le4)
+)
+
+tibble(
+  Parameter = m3_labels,
+  Mean_SD = fmt_mean_sd(m3_sum$mean, m3_sum$sd),
+  CI90 = fmt_ci(m3_sum$q05, m3_sum$q95, m3_sum$sd),
+  Economic_Effect = m3_interp
+) |>
+  bda_kable(
+    col.names = c("Model M3 Parameter", "Post. Mean (SD)", "90% Credible Interval", "Substantive Interpretation"),
+    font_size = 8.4,
+    scale = TRUE
+  )
+```
+
+```{r}
+#| label: fig-milan
+#| fig-cap: "Substantive findings from Model M3: (A) posterior medians, 50% CIs, and 90% CIs for multiplicative percentage price associations; (B) comparison of M1 mean log-residuals and M3 posterior NIL intercepts u_0j (with 90% CIs) across 76 Milan NILs, shaded by neighborhood sample size."
+#| out-width: "100%"
+knitr::include_graphics(fig_path("fig8_substantive_milan"))
+```
+
+**Property characteristics and host attributes (RQ1).** Additional
+bathrooms and bedrooms are associated with higher conditional median
+prices: approximately $+20.6\%$ per bathroom (90% credible interval
+$[+16.6\%, +24.6\%]$) and $+12.8\%$ per bedroom ($[+10.4\%, +15.4\%]$).
+The population-level capacity coefficient corresponds to a $+17.6\%$
+increase per doubling of guest capacity ($[+15.2\%, +20.2\%]$). Listings
+indicating an elevator have an estimated premium of $+4.8\%$
+($[+2.8\%, +6.8\%]$), while private rooms have a $-16.3\%$
+($[-19.7\%, -12.8\%]$) lower median price than entire homes or
+apartments with the same modeled characteristics (@fig-milan A).
+
+The estimated associations with Superhost and multi-listing host status
+are smaller. Superhost status corresponds to approximately $+1.8\%$,
+with posterior probability $P(\beta_{\text{super}} > 0 \mid y) = 0.92$,
+although its 90% credible interval ($[-0.3\%, +4.0\%]$) includes zero.
+The multi-listing host estimate is $+0.7\%$ ($[-1.2\%, +2.8\%]$),
+compatible with small negative or positive associations. Review volume
+is negatively associated with price: a one-unit increase in
+$\log(1 + \text{reviews})$ corresponds to approximately $-5.2\%$
+($[-5.8\%, -4.6\%]$). This observational association does not identify
+the causal direction between listed prices, bookings, and accumulated
+reviews.
+
+**Distance and neighborhood heterogeneity (RQ2).** The distance
+coefficient in **M3** is $-0.0894$ (SD $0.0077$), corresponding to an
+estimated $-8.6\%$ lower median price per additional kilometer from
+Piazza del Duomo. Its magnitude is approximately $29\%$ smaller than
+**M1**'s coefficient of $-0.126$ (SD $0.005$); most of this shift
+already appears in **M2** ($-0.095$, SD $0.009$), though because **M3**
+changes the neighborhood structure, observation family, and scale
+specification together, the full difference relative to **M1** cannot be
+attributed exclusively to the hierarchical component.
+
+Substantial neighborhood-level variation remains after adjusting for the
+included covariates, with a between-NIL intercept SD of $\tau_0 = 0.114$
+(90% credible interval $[0.093, 0.138]$). At the reference capacity of
+two guests, estimated intercept deviations correspond to approximately
+$+39\%$ for *Duomo*, $+28\%$ for *Brera*, $-17\%$ for *Lodi–Corvetto*,
+and $-10\%$ for *Bovisa*, relative to an otherwise identical listing
+with a zero neighborhood deviation. These terms summarize remaining
+neighborhood-associated differences without identifying their underlying
+urban or socioeconomic causes. Notably, three peripheral NILs 6.4–7.2 km
+from the center (*Gallaratese*, *Comasina*, and *Quarto Cagnino*) are
+among the eight largest positive deviations (@tbl-app-nils), although
+only *Gallaratese* has a 90% interval excluding zero; radial distance
+alone therefore does not fully describe Milan's price geography.
+
+**Partial pooling and varying capacity slopes.** @fig-milan B compares
+neighborhood mean log-residuals from **M1** with posterior NIL
+intercepts from **M3**. *Figino* ($n_j = 1$) illustrates the limited
+information available in sparse neighborhoods: its single listing yields
+an **M1** residual of $+1.11$, whereas its **M3** intercept deviation is
+$+0.05$ with a wide 90% credible interval of $[-0.13, +0.25]$. This
+pattern is consistent with hierarchical regularization while retaining
+substantial uncertainty about sparse neighborhoods, although because the
+two axes come from different model specifications, the plot does not
+isolate the contribution of partial pooling alone.
+
+The estimated between-NIL capacity-slope SD is relatively small,
+$\tau_1 = 0.026$, with notable relative uncertainty ($[0.003, 0.054]$).
+The intercept–slope correlation is also imprecisely estimated
+($\rho = -0.13$, 90% credible interval $[-0.64, 0.48]$), leaving its
+direction unresolved.
+
+**Residual scale and heavy tails (RQ3).** **M3** identifies
+covariate-associated differences in the conditional residual scale
+$\sigma_i$ of log-prices: private rooms have an estimated $+38\%$ larger
+residual scale ($\gamma_{\text{priv}} = 0.323$), doubling guest capacity
+is associated with a $+9.2\%$ larger scale
+($\gamma_{\text{acc}} = 0.088$), and each additional kilometer from
+Piazza del Duomo is associated with a $3.1\%$ smaller scale
+($\gamma_{\text{dist}} = -0.031$). These estimates refer to the
+Student-$t$ scale parameter on the log-price scale rather than overall
+price dispersion in euros. Finally, the estimated degrees of freedom,
+$\nu = 3.42$ (90% credible interval $[3.06, 3.82]$,
+$P(\nu \le 4 \mid y) = 0.99$), support substantially heavier conditional
+tails than a Gaussian observation model.
+
+# Discussion, Limitations, and Conclusion
+
+## Limitations, Modeling Issues, and Potential Improvements {#sec-limitations}
+
+During the workflow, two practical modeling issues shaped our final
+specification: first, fitting **M2** with Stan's default
+`adapt_delta = 0.80` produced a divergent transition, which was
+eliminated by increasing `adapt_delta` to `0.95`; second, posterior
+predictive checks and LOO-PIT diagnostics revealed that the Gaussian
+observation models (**M1** and **M2**) underestimated central density,
+relative tail spread, and private-room dispersion, motivating **M3**.
+
+Even with **M3**'s improved fit and calibration, several limitations
+remain and suggest concrete directions for future work:
+
+1.  **Unmodeled spatial contiguity across NIL borders:** The
+    hierarchical prior
+    $(u_{0j}, u_{1j})^\top \sim \mathcal{N}_2(\mathbf{0}, \Sigma_u)$
+    treats NILs as exchangeable conditional on radial distance from
+    Piazza del Duomo, ignoring geographic adjacency and transit
+    corridors. Replacing exchangeable group effects with an Intrinsic
+    Conditional Autoregressive (ICAR / BYM2) prior over the NIL
+    adjacency graph or an approximate Hilbert-space Gaussian process
+    (HSGP) over `(longitude, latitude)` would allow sparse NILs to
+    borrow strength from contiguous neighbors rather than shrinking only
+    toward the radial trend.
+2.  **Single cross-sectional snapshot:** The data come from a single
+    September 2026 Inside Airbnb snapshot rather than a multi-period
+    panel. Advertised prices may therefore reflect seasonal or
+    event-related demand specific to that period (such as autumn fashion
+    and trade events in Milan), which cannot be separated from
+    persistent neighborhood differences without multi-quarter data.
+3.  **Listed rates vs. realized bookings and omitted attributes:**
+    Inside Airbnb records *advertised* nightly rates rather than
+    realized transaction prices, and important physical attributes such
+    as floor area ($\text{m}^2$) or interior condition are unavailable.
+    Incorporating occupancy data or richer property-quality features
+    could further reduce unexplained residual variation.
+4.  **Observational design and review-volume endogeneity:** All
+    estimated coefficients represent conditional associations in
+    observational data rather than causal effects. In particular,
+    `log_reviews_c` is likely endogenous to past pricing and booking
+    history, so its negative association ($-0.053$) should be
+    interpreted descriptively and predictively rather than causally.
+5.  **Joint expansion in M3 and same-snapshot evaluation:** Because
+    **M3** introduces both the Student-$t$ observation model and the
+    covariate-dependent scale submodel at the same time, our comparison
+    does not isolate the individual contribution of each modification;
+    fitting an intermediate homoscedastic Student-$t$ model would
+    separate them. In addition, the held-out test set comes from the
+    same snapshot and reports aggregate metrics, without assessing
+    subgroup-specific calibration across individual NILs, room types, or
+    price tiers.
+6.  **Filtered sample scope:** Our findings apply to the filtered
+    residential-listing sample (`minimum_nights <= 30`, residential room
+    types, and non-missing prices within €20–€2,000); excluding listings
+    with missing prices and prices outside €20–€2,000 limits
+    generalization to the full platform market and its most extreme
+    price segments.
+7.  **Symmetric tails and untreated truncation:** The Student-$t$
+    observation model is symmetric, whereas the LOO-PIT check
+    (@fig-loopit A3) suggests that residual log-prices remain slightly
+    right-skewed. In addition, prices were filtered to €20–€2,000, but
+    the likelihood ignores this truncation. A skewed heavy-tailed
+    observation model (e.g., a skew-$t$ distribution) or a truncated
+    likelihood (`log_price | trunc(lb = log(20), ub = log(2000))`) could
+    address these issues.
+
+## Conclusion
+
+Applying a full Bayesian workflow to Milan's short-term rental market
+shows that pooled and homoscedastic Gaussian regressions do not
+adequately capture the distribution of advertised nightly prices.
+Regarding **RQ1**, structural capacity and layout (bathrooms, guest
+capacity, bedrooms), room type, and listed elevator access show clear
+conditional associations with median nightly prices, whereas host-status
+indicators (Superhost and multi-listing status) exhibit much smaller
+associations after controlling for location and property attributes.
+Regarding **RQ2**, substantial neighborhood-level variation across
+Milan's NILs persists beyond radial distance from Piazza del Duomo
+($\tau_0 = 0.114$), with positive reference-capacity deviations in
+central districts such as *Duomo* ($+39\%$) and *Brera* ($+28\%$) and
+negative deviations in districts such as *Lodi–Corvetto* ($-17\%$) and
+*Bovisa* ($-10\%$), while hierarchical partial pooling regularizes
+sparse neighborhoods such as *Figino* ($n_j = 1$) while retaining wide
+uncertainty; cross-NIL variation in the capacity slope is comparatively
+small ($\tau_1 = 0.026$). Regarding **RQ3**, posterior predictive checks
+and LOO-PIT diagnostics exposed clear Gaussian misspecification in
+central concentration, tail spread, and private-room dispersion.
+Expanding to the hierarchical distributional Student-$t$ model (**M3**,
+$\nu = 3.42$, $P(\nu \le 4 \mid y) = 0.99$) improved
+$\widehat{\text{elpd}}_{\text{loo}}$ by $+310$ ($\text{SE} = 38$) over
+**M2** and $+409$ ($\text{SE} = 35$) over **M1**, while achieving the
+lowest held-out median absolute error (€34.3/night) and $90.1\%$
+empirical 90% interval coverage with narrower average intervals (€232
+vs. €263–€271).
+
+# Self-Reflection
+
+Conducting this project reinforced several practical lessons about the
+Bayesian workflow that were much clearer on an open-ended real-world
+dataset than in structured weekly exercises. First, we saw how posterior
+predictive checks drive model improvement: relying solely on coefficient
+tables in **M2** would have missed the central-peak under-prediction,
+tail-spread discrepancy, and private-room dispersion misfit that
+motivated **M3** and produced roughly three times the
+$\widehat{\text{elpd}}_{\text{loo}}$ improvement of the hierarchical
+expansion alone. Second, encountering an HMC divergence at default
+`adapt_delta = 0.80` made the role of sampler diagnostics and step-size
+adaptation concrete rather than abstract. Third, combining `priorsense`
+power-scaling diagnostics with explicit alternative-prior refits
+clarified how to evaluate prior sensitivity systematically across all
+candidate models, while checking MCSE enforced discipline in reporting
+meaningful significant digits. Finally, reviewing our own results taught
+us the importance of disciplined interpretation—distinguishing
+conditional associations from causal claims, and being explicit about
+what a given model comparison can and cannot isolate.
+
+## Declaration on the Use of Artificial Intelligence {.unnumbered}
+
+AI tools (Gemini and ChatGPT) assisted with R/`brms`/`ggplot2` code
+structuring, formatting, and English polishing. All research questions,
+data and regulatory filtering choices, model progression, diagnostic
+checks, and interpretations were performed by the authors.
+
+\newpage
+
+# References {.unnumbered}
+
+::: {#refs}
+:::
+
+\newpage
+
+# Appendix {.unnumbered}
+
+## Software Versions {.unnumbered}
+
+The software versions used for model estimation, diagnostics, and model
+comparison are reported below.
+
+```{r}
+#| label: tbl-software
+#| tbl-cap: "Software versions used for model estimation and diagnostics."
+tibble(
+  Software = c("R", "brms", "CmdStanR", "CmdStan", "loo", "priorsense"),
+  Version = c(
+    as.character(getRversion()),
+    as.character(utils::packageVersion("brms")),
+    as.character(utils::packageVersion("cmdstanr")),
+    as.character(cmdstanr::cmdstan_version()),
+    as.character(utils::packageVersion("loo")),
+    as.character(utils::packageVersion("priorsense"))
+  )
+) |>
+  bda_kable(
+    col.names = c("Software", "Version"),
+    align = c("l", "r"),
+    font_size = 9,
+    scale = TRUE
+  )
+```
+
+## Appendix A: Complete Model Specifications and Workflow Code {.unnumbered}
+
+Below is the complete, self-contained `brms` model specification for all
+three candidate models (**M1**, **M2**, **M3**), prior predictive
+checks, and explicit sensitivity refits.
+
+``` r
+# Model 1: Pooled Linear Gaussian Baseline
+f1 <- bf(
+  log_price ~ 1 + log2_acc_c + bedrooms_c + bathrooms_c + is_private_room +
+    dist_duomo_c + has_elevator + is_superhost + is_multi_host + log_reviews_c,
+  family = gaussian()
+)
+p1 <- c(
+  prior(normal(5.0, 0.7), class = "Intercept"),
+  prior(normal(0, 0.5),   class = "b"),
+  prior(exponential(2),   class = "sigma")
+)
+
+# Model 2: Hierarchical Varying-Intercept & Varying-Slope Gaussian across 76 NILs
+f2 <- bf(
+  log_price ~ 1 + log2_acc_c + bedrooms_c + bathrooms_c + is_private_room +
+    dist_duomo_c + has_elevator + is_superhost + is_multi_host + log_reviews_c +
+    (1 + log2_acc_c | nil),
+  family = gaussian()
+)
+p2 <- c(
+  prior(normal(5.0, 0.7),  class = "Intercept"),
+  prior(normal(0, 0.5),    class = "b"),
+  prior(normal(0, 0.4),    class = "sd", coef = "Intercept", group = "nil"),
+  prior(normal(0, 0.25),   class = "sd", coef = "log2_acc_c", group = "nil"),
+  prior(lkj(2),            class = "cor", group = "nil"),
+  prior(exponential(2),    class = "sigma")
+)
+
+# Model 3: Hierarchical Distributional Student-t (Heavy Tails + Heteroscedastic Scale)
+f3 <- bf(
+  log_price ~ 1 + log2_acc_c + bedrooms_c + bathrooms_c + is_private_room +
+    dist_duomo_c + has_elevator + is_superhost + is_multi_host + log_reviews_c +
+    (1 + log2_acc_c | nil),
+  sigma ~ 1 + is_private_room + dist_duomo_c + log2_acc_c,
+  family = student()
+)
+p3 <- c(
+  prior(normal(5.0, 0.7),  class = "Intercept"),
+  prior(normal(0, 0.5),    class = "b"),
+  prior(normal(0, 0.4),    class = "sd", coef = "Intercept", group = "nil"),
+  prior(normal(0, 0.25),   class = "sd", coef = "log2_acc_c", group = "nil"),
+  prior(lkj(2),            class = "cor", group = "nil"),
+  prior(normal(-1.0, 0.5), class = "Intercept", dpar = "sigma"),
+  prior(normal(0, 0.3),    class = "b", dpar = "sigma"),
+  prior(gamma(2, 0.1),     class = "nu")
+)
+
+# MCMC sampling (4 chains; 2000 iter for M1, M2 and initial M3; 4000 for final M3)
+m1 <- brm(f1, data = d_train, prior = p1, chains = 4, iter = 2000, warmup = 1000,
+          control = list(adapt_delta = 0.95), backend = "cmdstanr", cores = 4, seed = 2026)
+m2_init <- brm(f2, data = d_train, prior = p2, chains = 4, iter = 2000, warmup = 1000,
+          control = list(adapt_delta = 0.80), backend = "cmdstanr",
+               cores = 4, seed = 2026)
+m2 <- brm(f2, data = d_train, prior = p2, chains = 4, iter = 2000, warmup = 1000,
+          control = list(adapt_delta = 0.95), backend = "cmdstanr", cores = 4, seed = 2026)
+m3_init <- brm(f3, data = d_train, prior = p3, chains = 4, iter = 2000, warmup = 1000,
+               control = list(adapt_delta = 0.95), backend = "cmdstanr",
+               cores = 4, seed = 2026)
+m3 <- brm(f3, data = d_train, prior = p3, chains = 4, iter = 4000, warmup = 2000,
+          control = list(adapt_delta = 0.95), backend = "cmdstanr", cores = 4, seed = 2026)
+
+# Prior predictive simulations (sample_prior = "only")
+m1_prior <- brm(f1, data = d_train, prior = p1, sample_prior = "only",
+                chains = 4, iter = 1000, warmup = 500, backend = "cmdstanr", seed = 2026)
+m2_prior <- brm(f2, data = d_train, prior = p2, sample_prior = "only",
+                chains = 4, iter = 1000, warmup = 500, backend = "cmdstanr", seed = 2026)
+m3_prior <- brm(f3, data = d_train, prior = p3, sample_prior = "only",
+                chains = 4, iter = 1000, warmup = 500, backend = "cmdstanr", seed = 2026)
+
+# Power-scaling sensitivity diagnostics (priorsense; all core parameters)
+ps1 <- powerscale_sensitivity(
+  m1,
+  variable = c("b_Intercept", "b_log2_acc_c", "b_bedrooms_c", "b_bathrooms_c",
+               "b_is_private_room", "b_dist_duomo_c", "b_has_elevator",
+               "b_is_superhost", "b_is_multi_host", "b_log_reviews_c", "sigma")
+)
+ps2 <- powerscale_sensitivity(
+  m2,
+  variable = c("b_Intercept", "b_log2_acc_c", "b_bedrooms_c", "b_bathrooms_c",
+               "b_is_private_room", "b_dist_duomo_c", "b_has_elevator",
+               "b_is_superhost", "b_is_multi_host", "b_log_reviews_c",
+               "sd_nil__Intercept", "sd_nil__log2_acc_c",
+               "cor_nil__Intercept__log2_acc_c", "sigma")
+)
+ps3 <- powerscale_sensitivity(
+  m3,
+  variable = c("b_Intercept", "b_log2_acc_c", "b_bedrooms_c", "b_bathrooms_c",
+               "b_is_private_room", "b_dist_duomo_c", "b_has_elevator",
+               "b_is_superhost", "b_is_multi_host", "b_log_reviews_c",
+               "sd_nil__Intercept", "sd_nil__log2_acc_c",
+               "cor_nil__Intercept__log2_acc_c",
+               "b_sigma_Intercept", "b_sigma_is_private_room",
+               "b_sigma_dist_duomo_c", "b_sigma_log2_acc_c", "nu")
+)
+
+# Explicit alternative priors (Tighter Informative vs. Wider Diffuse) for M1, M2, M3
+p1_tight <- c(
+  prior(normal(4.9, 0.3), class = "Intercept"),
+  prior(normal(0, 0.2),   class = "b"),
+  prior(exponential(4),   class = "sigma")
+)
+p1_wide <- c(
+  prior(normal(5.0, 1.5), class = "Intercept"),
+  prior(normal(0, 1.5),   class = "b"),
+  prior(exponential(0.5), class = "sigma")
+)
+
+p2_tight <- c(
+  prior(normal(4.9, 0.3),  class = "Intercept"),
+  prior(normal(0, 0.2),    class = "b"),
+  prior(normal(0, 0.15),   class = "sd", coef = "Intercept", group = "nil"),
+  prior(normal(0, 0.10),   class = "sd", coef = "log2_acc_c", group = "nil"),
+  prior(lkj(4),            class = "cor", group = "nil"),
+  prior(exponential(4),    class = "sigma")
+)
+p2_wide <- c(
+  prior(normal(5.0, 1.5),  class = "Intercept"),
+  prior(normal(0, 1.5),    class = "b"),
+  prior(normal(0, 1.0),    class = "sd", coef = "Intercept", group = "nil"),
+  prior(normal(0, 0.8),    class = "sd", coef = "log2_acc_c", group = "nil"),
+  prior(lkj(1),            class = "cor", group = "nil"),
+  prior(exponential(0.5),  class = "sigma")
+)
+
+p3_tight <- c(
+  prior(normal(4.9, 0.3),   class = "Intercept"),
+  prior(normal(0, 0.2),     class = "b"),
+  prior(normal(0, 0.15),    class = "sd", coef = "Intercept", group = "nil"),
+  prior(normal(0, 0.10),    class = "sd", coef = "log2_acc_c", group = "nil"),
+  prior(lkj(4),             class = "cor", group = "nil"),
+  prior(normal(-1.0, 0.25), class = "Intercept", dpar = "sigma"),
+  prior(normal(0, 0.15),    class = "b", dpar = "sigma"),
+  prior(gamma(4, 0.2),      class = "nu")
+)
+p3_wide <- c(
+  prior(normal(5.0, 1.5),   class = "Intercept"),
+  prior(normal(0, 1.5),     class = "b"),
+  prior(normal(0, 1.0),     class = "sd", coef = "Intercept", group = "nil"),
+  prior(normal(0, 0.8),     class = "sd", coef = "log2_acc_c", group = "nil"),
+  prior(lkj(1),             class = "cor", group = "nil"),
+  prior(normal(-1.0, 1.2),  class = "Intercept", dpar = "sigma"),
+  prior(normal(0, 1.0),     class = "b", dpar = "sigma"),
+  prior(gamma(2, 0.05),     class = "nu")
+)
+
+# Explicit alternative-prior MCMC refits (1500 iter for M1/M2; 3000 iter for M3)
+m1_tight <- brm(f1, data = d_train, prior = p1_tight, chains = 4, iter = 1500, warmup = 750,
+                control = list(adapt_delta = 0.95), backend = "cmdstanr", seed = 2026)
+m1_wide  <- brm(f1, data = d_train, prior = p1_wide,  chains = 4, iter = 1500, warmup = 750,
+                control = list(adapt_delta = 0.95), backend = "cmdstanr", seed = 2026)
+m2_tight <- brm(f2, data = d_train, prior = p2_tight, chains = 4, iter = 1500, warmup = 750,
+                control = list(adapt_delta = 0.95), backend = "cmdstanr", seed = 2026)
+m2_wide  <- brm(f2, data = d_train, prior = p2_wide,  chains = 4, iter = 1500, warmup = 750,
+                control = list(adapt_delta = 0.95), backend = "cmdstanr", seed = 2026)
+m3_tight <- brm(f3, data = d_train, prior = p3_tight, chains = 4,
+                iter = 3000, warmup = 1500,
+                control = list(adapt_delta = 0.95), backend = "cmdstanr", seed = 2026)
+m3_wide  <- brm(f3, data = d_train, prior = p3_wide,  chains = 4,
+                iter = 3000, warmup = 1500,
+                control = list(adapt_delta = 0.95), backend = "cmdstanr", seed = 2026)
+```
+
+\newpage
+
+## Appendix B: Detailed Parameter Comparison, Sensitivity Refits, and NIL Rankings {.unnumbered}
+
+@tbl-app-m12, @tbl-app-sens, and @tbl-app-nils report full posterior
+parameter summaries for **M1** and **M2**, numerical estimates from the
+six explicit alternative-prior MCMC refits, and neighborhood-level
+posterior estimates across Milan's NILs.
+
+```{r}
+#| label: tbl-app-m12
+#| tbl-cap: "Posterior means and 90% credible intervals for M1 (Pooled Gaussian) and M2 (Hierarchical Gaussian), rounded to 2 significant digits of posterior SD."
+dr1 <- as_draws_df(m1)
+v1 <- c("b_Intercept", "b_log2_acc_c", "b_bedrooms_c", "b_bathrooms_c", "b_is_private_room",
+        "b_dist_duomo_c", "b_has_elevator", "b_is_superhost", "b_is_multi_host", "b_log_reviews_c", "sigma")
+v2 <- c(v1[1:10], "sd_nil__Intercept", "sd_nil__log2_acc_c", "cor_nil__Intercept__log2_acc_c", "sigma")
+
+s1 <- summarise_draws(subset_draws(dr1, variable = v1), mean = mean, sd = sd, q05 = ~quantile(.x, 0.05, names = FALSE), q95 = ~quantile(.x, 0.95, names = FALSE)) |>
+  mutate(M1_Est = paste0(mapply(function(e, d) sprintf(paste0("%.", d, "f"), e), mean, sig2_dec(sd)), " ", fmt_ci(q05, q95, sd))) |>
+  select(variable, M1_Est)
+s2 <- summarise_draws(subset_draws(dr2, variable = v2), mean = mean, sd = sd, q05 = ~quantile(.x, 0.05, names = FALSE), q95 = ~quantile(.x, 0.95, names = FALSE)) |>
+  mutate(M2_Est = paste0(mapply(function(e, d) sprintf(paste0("%.", d, "f"), e), mean, sig2_dec(sd)), " ", fmt_ci(q05, q95, sd))) |>
+  select(variable, M2_Est)
+
+full_join(s1, s2, by = "variable") |>
+  mutate(M1_Est = ifelse(is.na(M1_Est), "—", M1_Est)) |>
+  bda_kable(col.names = c("Parameter", "M1 Mean [90% CI]", "M2 Mean [90% CI]"), font_size = 8.5, scale = FALSE)
+```
+
+```{r}
+#| label: tbl-app-sens
+#| tbl-cap: "Sensitivity analysis numerical comparison across Tighter Informative, Baseline Weakly Informative, and Wider Diffuse prior regimes for Models M1, M2, and M3 (posterior mean and SD)."
+res$sens_refit_summary |>
+  mutate(Est = fmt_mean_sd(mean, sd)) |>
+  select(Model, variable, Prior_Regime, Est) |>
+  pivot_wider(names_from = Prior_Regime, values_from = Est) |>
+  bda_kable(
+    col.names = c("Model", "Parameter", "Tighter Informative", "Baseline Weakly Info.", "Wider Diffuse"),
+    font_size = 8.0,
+    scale = TRUE
+  )
+```
+
+```{r}
+#| label: tbl-app-nils
+#| tbl-cap: "Top 8 premium and Bottom 8 discounted Milan NILs under Model M3 (net of radial Duomo distance and structural attributes), plus sparse NILs illustrating Bayesian partial pooling."
+set.seed(2026)
+epred_m1 <- colMeans(posterior_epred(m1, ndraws = 500))
+raw_nil <- prep$d_train |>
+  mutate(res_m1 = log_price - epred_m1) |>
+  group_by(nil) |>
+  summarise(n_j = n(), dist_km = mean(dist_duomo_km), med_eur = median(price_eur), unpooled = mean(res_m1), .groups = "drop")
+
+re3 <- ranef(m3, probs = c(0.05, 0.95))$nil
+nil_tbl <- tibble(
+  nil = rownames(re3[, , "Intercept"]),
+  u0_mean = re3[, "Estimate", "Intercept"],
+  u0_q05  = re3[, "Q5", "Intercept"],
+  u0_q95  = re3[, "Q95", "Intercept"]
+) |>
+  left_join(raw_nil, by = "nil") |>
+  arrange(desc(u0_mean))
+
+bind_rows(
+  head(nil_tbl, 8) |> mutate(Category = "Top Premium"),
+  nil_tbl |> filter(nil %in% c("FIGINO", "BRUZZANO")) |> mutate(Category = "Sparse Shrinkage"),
+  tail(nil_tbl, 8) |> mutate(Category = "Most Discounted")
+) |>
+  mutate(
+    dist_km = sprintf("%.1f km", dist_km),
+    med_eur = sprintf("€%.0f", med_eur),
+    unpooled = sprintf("%+.2f", unpooled),
+    pooled_ci = sprintf("%+.2f [%+.2f, %+.2f]", u0_mean, u0_q05, ifelse(abs(u0_q95) < 0.005, 0, u0_q95)),
+    pct_shift = sprintf("%+.0f%%", 100 * (exp(u0_mean) - 1))
+  ) |>
+  select(Category, nil, n_j, dist_km, med_eur, unpooled, pooled_ci, pct_shift) |>
+  bda_kable(
+    col.names = c("Group", "Milan NIL", "n_j", "Mean Dist.", "Raw Med.", "M1 Mean Res.", "M3 Posterior u_0j [90% CI]", "Net % Shift"),
+    align = c("l", "l", "r", "r", "r", "r", "r", "r"),
+    font_size = 8.2,
+    scale = TRUE
+  )
+```
